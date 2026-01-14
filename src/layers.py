@@ -17,11 +17,11 @@ class FeedForward(nn.Module):
         :param x: B, S, d
         :return: B, S, d
         """
-        print(x.shape)
+        # print(x.shape)
         out = self.linear1(x)
         out = self.act(out)
         out = self.drop(out)
-        print(out.shape)
+        # print(out.shape)
         out = self.linear2(out)
         out = self.drop(out)
         return out
@@ -58,6 +58,7 @@ class DecoderLayer(nn.Module):
         )
         self.pre_norm = nn.LayerNorm(input_dim)
         self.pre_ca_norm = nn.LayerNorm(input_dim)
+        self.memory_norm = nn.LayerNorm(input_dim)
         self.post_ca_norm = nn.LayerNorm(input_dim)
         self.ffn = FeedForward(input_dim, input_dim * 4, dropout=ffn_dropout)
 
@@ -66,6 +67,6 @@ class DecoderLayer(nn.Module):
         x = input + self.sa(self.pre_norm(input), self.pre_norm(input), is_causal=True)
 
         # CA
-        x = x + self.ca(self.pre_ca_norm(x), self.pre_ca_norm(data), mask=attn_mask)
+        x = x + self.ca(self.pre_ca_norm(x), self.memory_norm(data), mask=attn_mask)
 
         return x + self.ffn(self.post_ca_norm(x))

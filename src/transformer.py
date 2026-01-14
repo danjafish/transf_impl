@@ -1,8 +1,11 @@
 import math
 
+import numpy as np
 import torch
 from torch import nn
-from layers import EncoderLayer, DecoderLayer
+
+from layers import DecoderLayer, EncoderLayer
+from support import make_src_key_padding_mask
 
 
 class PositionalEncoding(nn.Module):
@@ -31,7 +34,7 @@ class PositionalEncoding(nn.Module):
 
         Args:
             embed_dim (int): Even embedding width D for the sine/cosine pairs.
-            max_len (int, optional): Maximum sequence length to precompute. Defaults to 300.
+            max_len (int): Maximum sequence length to precompute.
         """
         super().__init__()
         self.embed_dim = embed_dim
@@ -90,12 +93,24 @@ class PositionalEncoding(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, n_layers, input_dim,
-                 feature_dim, attn_dropout_p=0.0, ffn_dropout=0.0, n_heads=4):
+    def __init__(
+        self,
+        n_layers,
+        input_dim,
+        feature_dim,
+        attn_dropout_p=0.0,
+        ffn_dropout=0.0,
+        n_heads=4,
+    ):
         super().__init__()
         self.n_layers = n_layers
         self.encoder_list = nn.ModuleList(
-            [EncoderLayer(input_dim, feature_dim, attn_dropout_p, ffn_dropout, n_heads) for _ in range(self.n_layers)]
+            [
+                EncoderLayer(
+                    input_dim, feature_dim, attn_dropout_p, ffn_dropout, n_heads
+                )
+                for _ in range(self.n_layers)
+            ]
         )
 
     def forward(self, x, attn_mask=None):
@@ -105,15 +120,27 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, n_layers, input_dim,
-                 feature_dim, attn_dropout_p=0.0, ffn_dropout=0.0, n_heads=4):
+    def __init__(
+        self,
+        n_layers,
+        input_dim,
+        feature_dim,
+        attn_dropout_p=0.0,
+        ffn_dropout=0.0,
+        n_heads=4,
+    ):
         super().__init__()
         self.n_layers = n_layers
         self.decoder_list = nn.ModuleList(
-            [DecoderLayer(input_dim, feature_dim, attn_dropout_p, ffn_dropout, n_heads) for _ in range(self.n_layers)]
+            [
+                DecoderLayer(
+                    input_dim, feature_dim, attn_dropout_p, ffn_dropout, n_heads
+                )
+                for _ in range(self.n_layers)
+            ]
         )
 
-    def forward(self,  input, data, attn_mask=None):
+    def forward(self, input, data, attn_mask=None):
         x = input
         for l in self.decoder_list:
             x = l(x, data, attn_mask)
@@ -121,8 +148,25 @@ class Decoder(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, emb_dim, feature_dim, n_encoders, n_decoders, attn_dropout, ffn_dropout, n_heads, max_len):
+    def __init__(
+        self,
+        emb_dim,
+        feature_dim,
+        n_encoders,
+        n_decoders,
+        tgt_vocab_size,
+        src_vocab_size,
+        max_len,
+        n_heads=4,
+        padding_idx=0,
+        attn_dropout=0.0,
+        ffn_dropout=0.0,
+    ):
         super().__init__()
+
+        self.emb_dim = emb_dim
+        self.max_len = max_len
+        self.padding_idx = padding_idx
 
         self.encoder = Encoder(
             n_layers=n_encoders,
@@ -130,7 +174,7 @@ class Transformer(nn.Module):
             feature_dim=feature_dim,
             attn_dropout_p=attn_dropout,
             ffn_dropout=ffn_dropout,
-            n_heads=n_heads
+            n_heads=n_heads,
         )
 
         self.decoder = Decoder(
@@ -139,41 +183,101 @@ class Transformer(nn.Module):
             feature_dim=feature_dim,
             attn_dropout_p=attn_dropout,
             ffn_dropout=ffn_dropout,
-            n_heads=n_heads
+            n_heads=n_heads,
         )
 
-        self.PE = PositionalEncoding(
-            embed_dim=emb_dim,
-            max_len=max_len
+        self.PE = PositionalEncoding(embed_dim=emb_dim, max_len=max_len)
 
+        self.source_embedding = nn.Embedding(
+            src_vocab_size, embedding_dim=emb_dim, padding_idx=padding_idx
         )
+        self.target_embedding = nn.Embedding(
+            tgt_vocab_size, embedding_dim=emb_dim, padding_idx=padding_idx
+        )
+
+        self.lm_head = nn.Linear(emb_dim, tgt_vocab_size)
 
     def encode(self, x, encoder_mask=None):
-        # encode input sequence x, size B,S,emb_dim
-        # already after embedding layer and pos encoder
-        # run Encoder, return memory
+        return self.encoder(x, encoder_mask)
+
+    def decoder_step(self):
+        # TODO: that's for inference - define later
         pass
 
-    def decode_step(self, x, memory, sa_mask=None, ca_mask=None):
-        # x: at step t of decoding - already decoded tokens 0...t-1: B,t,emb_dim
+    def decode(self, x, memory, sa_mask=None, ca_mask=None):
+        # only train & eval, no inference  - teacher forcing
+        # x: ground truth, after embeddind and positional encoding steps, B,T-1,emb_dim (no eos token)
         # memory - B, S, emb_dim - encoder output.
-        # sa_mask - self attention mask
-        # ca_mask - cross attention mask
-        # run decoding for step t
-        # based on last hidden layer output (B, T-1, D), make an MLP prediction
-        # return logits
-        # return: B, 1, vocab_tgt
-        # TODO: cashed K and V
-        pass
+        # sa_mask - self attention mask, causal
+        # ca_mask - cross attention mask, full
+        # run decoding layers with teacher forcing
+        # based on last hidden state output (B, T-1, D), make an MLP prediction for the full sequence at once
+        # return hidden
+        # return: B, T-1, vocab_tgt (no bos token)
+        return self.decoder(x, memory, ca_mask)
 
-    def generate(self, logits, strategy='default'):
-        # get B, S, logits, return sequence, use strategy to decide how it will be generated
-        pass
+    def generate(self, src_ids, bos_token, eos_token, strategy="greedy"):
+        # get src_ids, return sequence, use strategy to decide how it will be generated
+        B, S = src_ids.size()
+        src_pad_mask = make_src_key_padding_mask(src_ids, self.padding_idx)
+        bos = torch.full(
+            (B, 1), bos_token, device=src_ids.device, dtype=torch.long
+        )  # B, 1
+        generated = bos
+        finished = torch.zeros((B, 1), device=src_ids.device, dtype=torch.bool)
+        self.eval()
+        with torch.no_grad():
+            src_emb = math.sqrt(self.emb_dim) * self.source_embedding(src_ids)
+            src_emb += self.PE.get(S, device=src_emb.device, dtype=src_emb.dtype)
+            memory = self.encoder(src_emb, src_pad_mask)
+            max_steps = self.PE.max_len - generated.size(1)
+            for _ in range(max_steps):
+                T = generated.size(1)
+                tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(generated)
+                tgt_emb += self.PE.get(T, device=tgt_emb.device, dtype=tgt_emb.dtype)
+                hidden = self.decoder(
+                    tgt_emb, memory, attn_mask=src_pad_mask
+                )  # [B, t, D]
+                h_last = hidden[:, -1, :]
+                logits = self.lm_head(h_last)  # [B, V]
+                if strategy == "greedy":
+                    token = torch.argmax(logits, dim=-1).view(-1, 1)
+                    print(token)
+                    finished = finished | (token == eos_token)
+                    print(finished)
+                    token[finished] = eos_token
 
-    def forward(self, tokens):
-        # input tokens - B, S, 1
-        # run Embedding layet, position encoding
+                    generated = torch.cat([generated, token], dim=-1)
+                else:
+                    raise RuntimeError("Only greedy strategy is supported for now")
+                if finished.all():
+                    break
+
+        return generated
+
+    def forward(self, src_ids, tgt_ids, src_pad_mask=None, tgt_pad_mask=None):
+        # for train and eval
+        # input tokens - B, S
+        # run Embedding layer, position encoding
         # Then Encode
-        # Run decoder steps to get logits
-        # predict sequence, compute loss. Return - prediction and loss
-        pass
+        # Run decoder to get logits
+        # predict sequence, compute loss. Return - logits
+        # loss will be computed outside
+        S = src_ids.size(1)
+        T = tgt_ids.size(1)
+        if src_pad_mask is None:
+            src_pad_mask = make_src_key_padding_mask(
+                src_ids, self.padding_idx
+            )  # [B,1,1,S]
+
+        src_emb = math.sqrt(self.emb_dim) * self.source_embedding(src_ids)
+        src_emb += self.PE.get(S, device=src_emb.device, dtype=src_emb.dtype)
+
+        tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(tgt_ids[:, :-1])
+        tgt_emb += self.PE.get(T - 1, device=tgt_emb.device, dtype=tgt_emb.dtype)
+
+        memory = self.encoder(src_emb, src_pad_mask)
+
+        logits = self.lm_head(self.decode(tgt_emb, memory, None, src_pad_mask))
+
+        return logits

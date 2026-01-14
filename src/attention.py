@@ -84,7 +84,7 @@ class MultiHeadAttention(nn.Module):
         K = K.reshape(B, Sk, H, dk).transpose(1, 2)
         V = V.reshape(B, Sv, H, dv).transpose(1, 2)
 
-        print(Q.shape, K.shape, V.shape)
+        # print(Q.shape, K.shape, V.shape)
 
         Z = scaled_dot_product_attention(
             Q,
@@ -94,7 +94,8 @@ class MultiHeadAttention(nn.Module):
             is_causal=is_causal,
             dropout_p=self.attn_dropout_p if self.training else 0.0,
         )
-        Z = Z.reshape(B, Sq, Cv)
+        Z = Z.transpose(1, 2).contiguous()
+        Z = Z.view(B, Sq, Cv)
         Z = self.output_projection(Z)
 
         return Z
