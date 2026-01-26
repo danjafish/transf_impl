@@ -6,6 +6,7 @@ from torch import nn
 
 from layers import DecoderLayer, EncoderLayer
 from support import make_src_key_padding_mask
+import torch.nn.functional as F
 
 
 class PositionalEncoding(nn.Module):
@@ -140,10 +141,10 @@ class Decoder(nn.Module):
             ]
         )
 
-    def forward(self, input, data, attn_mask=None):
+    def forward(self, input, data, sa_mask=None, attn_mask=None):
         x = input
         for l in self.decoder_list:
-            x = l(x, data, attn_mask)
+            x = l(x, data, sa_mask, attn_mask)
         return x
 
 
@@ -214,46 +215,146 @@ class Transformer(nn.Module):
         # based on last hidden state output (B, T-1, D), make an MLP prediction for the full sequence at once
         # return hidden
         # return: B, T-1, vocab_tgt (no bos token)
-        return self.decoder(x, memory, ca_mask)
+        return self.decoder(x, memory, sa_mask, ca_mask)
 
-    def generate(self, src_ids, bos_token, eos_token, strategy="greedy"):
-        # get src_ids, return sequence, use strategy to decide how it will be generated
+    def generate(
+            self,
+            src_ids: torch.Tensor,
+            bos_token: int,
+            eos_token: int,
+            strategy: str = "greedy",
+            beam_size: int = 4,
+            len_penalty: float = 0.6,
+    ):
+        """
+        src_ids: [B, S]
+        returns: [B, <=max_len] (token ids)
+        """
+        device = src_ids.device
         B, S = src_ids.size()
-        src_pad_mask = make_src_key_padding_mask(src_ids, self.padding_idx)
-        bos = torch.full(
-            (B, 1), bos_token, device=src_ids.device, dtype=torch.long
-        )  # B, 1
-        generated = bos
-        finished = torch.zeros((B, 1), device=src_ids.device, dtype=torch.bool)
+
+        src_pad_mask = make_src_key_padding_mask(src_ids, self.padding_idx)  # [B,1,1,S]
+
         self.eval()
         with torch.no_grad():
+            # encode once
             src_emb = math.sqrt(self.emb_dim) * self.source_embedding(src_ids)
-            src_emb += self.PE.get(S, device=src_emb.device, dtype=src_emb.dtype)
+            src_emb = src_emb + self.PE.get(S, device=device, dtype=src_emb.dtype)
             memory = self.encoder(src_emb, src_pad_mask)
-            max_steps = self.PE.max_len - generated.size(1)
-            for _ in range(max_steps):
-                T = generated.size(1)
-                tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(generated)
-                tgt_emb += self.PE.get(T, device=tgt_emb.device, dtype=tgt_emb.dtype)
-                hidden = self.decoder(
-                    tgt_emb, memory, attn_mask=src_pad_mask
-                )  # [B, t, D]
-                h_last = hidden[:, -1, :]
-                logits = self.lm_head(h_last)  # [B, V]
-                if strategy == "greedy":
-                    token = torch.argmax(logits, dim=-1).view(-1, 1)
-                    print(token)
-                    finished = finished | (token == eos_token)
-                    print(finished)
-                    token[finished] = eos_token
 
-                    generated = torch.cat([generated, token], dim=-1)
-                else:
-                    raise RuntimeError("Only greedy strategy is supported for now")
-                if finished.all():
+            max_steps = self.PE.max_len  # hard cap by PE table
+
+            if strategy == "greedy":
+                generated = torch.full((B, 1), bos_token, device=device, dtype=torch.long)
+                finished = torch.zeros((B, 1), device=device, dtype=torch.bool)
+
+                for _ in range(max_steps - 1):
+                    T = generated.size(1)
+                    tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(generated)
+                    tgt_emb = tgt_emb + self.PE.get(T, device=device, dtype=tgt_emb.dtype)
+
+                    hidden = self.decoder(tgt_emb, memory, attn_mask=src_pad_mask)
+                    logits = self.lm_head(hidden[:, -1, :])  # [B, V]
+
+                    next_tok = torch.argmax(logits, dim=-1).view(B, 1)
+                    finished = finished | (next_tok == eos_token)
+                    next_tok[finished] = eos_token
+                    generated = torch.cat([generated, next_tok], dim=1)
+
+                    if finished.all():
+                        break
+                return generated
+
+            if strategy != "beam":
+                raise RuntimeError("strategy must be 'greedy' or 'beam'")
+
+            # -------- beam search --------
+            K = beam_size
+            # expand memory + mask to [B*K, ...]
+            memory = memory.repeat_interleave(K, dim=0)  # [B*K, S, D]
+            src_pad_mask = src_pad_mask.repeat_interleave(K, dim=0)  # [B*K,1,1,S]
+
+            # sequences and scores per beam
+            seqs = torch.full((B * K, 1), bos_token, device=device, dtype=torch.long)
+            scores = torch.full((B, K), float("-inf"), device=device)
+            scores[:, 0] = 0.0
+            scores = scores.view(B * K)  # [B*K]
+
+            finished = torch.zeros((B * K,), device=device, dtype=torch.bool)
+
+            for t in range(1, max_steps):
+                T = seqs.size(1)
+                tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(seqs)
+                tgt_emb = tgt_emb + self.PE.get(T, device=device, dtype=tgt_emb.dtype)
+
+                hidden = self.decoder(tgt_emb, memory, attn_mask=src_pad_mask)
+                logits = self.lm_head(hidden[:, -1, :])  # [B*K, V]
+                logp = F.log_softmax(logits, dim=-1)  # [B*K, V]
+
+                # don't expand finished beams: force EOS
+                if finished.any():
+                    logp[finished] = float("-inf")
+                    logp[finished, eos_token] = 0.0
+
+                V = logp.size(-1)
+                # candidate scores: [B*K, V] + [B*K,1] -> [B*K,V]
+                cand_scores = scores[:, None] + logp
+
+                # reshape to per-batch: [B, K*V]
+                cand_scores = cand_scores.view(B, K * V)
+
+                # take top K per batch
+                topk_scores, topk_idx = torch.topk(cand_scores, k=K, dim=-1)  # [B,K]
+
+                # derive which old beam and which token
+                beam_idx = topk_idx // V  # [B,K]
+                tok_idx = topk_idx % V  # [B,K]
+
+                # gather previous sequences
+                prev_seqs = seqs.view(B, K, -1)
+                gathered = prev_seqs.gather(
+                    1, beam_idx.unsqueeze(-1).expand(B, K, prev_seqs.size(-1))
+                )  # [B,K,T]
+
+                # append new tokens
+                new_seqs = torch.cat([gathered, tok_idx.unsqueeze(-1)], dim=-1)  # [B,K,T+1]
+
+                # update finished flags
+                new_finished = (tok_idx == eos_token)
+                # also keep finished if the selected previous beam was finished
+                prev_finished = finished.view(B, K).gather(1, beam_idx)
+                new_finished = new_finished | prev_finished
+
+                # flatten back
+                seqs = new_seqs.view(B * K, -1)
+                scores = topk_scores.view(B * K)
+                finished = new_finished.view(B * K)
+
+                # stop if all beams in all batches finished
+                if finished.view(B, K).all():
                     break
 
-        return generated
+            # choose best beam with length penalty
+            # length = number of tokens until first EOS (or full length)
+            seqs_bk = seqs.view(B, K, -1)
+            scores_bk = scores.view(B, K)
+
+            # compute lengths
+            eos_mask = (seqs_bk == eos_token)
+            # first eos position; if no eos -> full len
+            Tfinal = seqs_bk.size(-1)
+            idx = torch.arange(Tfinal, device=device).view(1, 1, -1)
+            eos_pos = torch.where(eos_mask, idx, torch.full_like(idx, Tfinal))
+            lengths = eos_pos.min(dim=-1).values  # [B,K]
+            lengths = torch.clamp(lengths, min=1).to(scores_bk.dtype)
+
+            lp = ((5.0 + lengths) / 6.0) ** len_penalty
+            norm_scores = scores_bk / lp
+
+            best = torch.argmax(norm_scores, dim=-1)  # [B]
+            out = seqs_bk[torch.arange(B, device=device), best]  # [B, T]
+
+            return out
 
     def forward(self, src_ids, tgt_ids, src_pad_mask=None, tgt_pad_mask=None):
         # for train and eval
@@ -273,11 +374,24 @@ class Transformer(nn.Module):
         src_emb = math.sqrt(self.emb_dim) * self.source_embedding(src_ids)
         src_emb += self.PE.get(S, device=src_emb.device, dtype=src_emb.dtype)
 
-        tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(tgt_ids[:, :-1])
+        # decoder input is shifted: exclude last token
+        tgt_in = tgt_ids[:, :-1]
+        tgt_emb = math.sqrt(self.emb_dim) * self.target_embedding(tgt_in)
         tgt_emb += self.PE.get(T - 1, device=tgt_emb.device, dtype=tgt_emb.dtype)
+
+        if tgt_pad_mask is None:
+            tgt_pad_mask = (tgt_in != self.padding_idx)  # [B, T-1]
+            tgt_pad_mask[:, 0] = True  # keep BOS even though id==pad_id
+            tgt_pad_mask = tgt_pad_mask[:, None, None, :]  # [B,1,1,T-1]
+        else:
+            if tgt_pad_mask.dim() == 2:
+                tgt_pad_mask = tgt_pad_mask[:, None, None, :].bool()
+            else:
+                tgt_pad_mask = tgt_pad_mask.bool()
+            tgt_pad_mask[:, :, :, 0] = True  # same BOS fix
 
         memory = self.encoder(src_emb, src_pad_mask)
 
-        logits = self.lm_head(self.decode(tgt_emb, memory, None, src_pad_mask))
+        logits = self.lm_head(self.decode(tgt_emb, memory, tgt_pad_mask, src_pad_mask))
 
         return logits

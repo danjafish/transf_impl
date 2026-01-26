@@ -19,9 +19,6 @@ class MyGPTDataset(torch.utils.data.Dataset):
         return len(self.dataset)
 
 
-import torch
-
-
 def gpt_collate_fn(batch):
     de_texts = [x[0] for x in batch]  # source (de)
     en_texts = [x[1] for x in batch]  # target (en)
@@ -30,7 +27,10 @@ def gpt_collate_fn(batch):
         de_texts, return_tensors="pt", padding=True, truncation=True
     )
     en_tokens = tokenizer_de_en(
-        text_target=en_texts, return_tensors="pt", padding=True, truncation=True
+        text_target=en_texts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
     )
 
     src_ids = de_tokens["input_ids"]  # [B, S]

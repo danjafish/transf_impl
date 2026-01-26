@@ -1,27 +1,32 @@
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 
 class TransLoss(nn.Module):
-    def forward(self, logits: torch.Tensor, tgt_ids: torch.Tensor, pad_id):
-        """
-        0...T-1 - sequence tokens
+    def __init__(self, label_smoothing: float = 0.0):
+        super().__init__()
+        assert 0.0 <= label_smoothing < 1.0
+        self.label_smoothing = label_smoothing
 
-        :param logits: shape B, T-1, vocab_size - predicted logits for each token 1,...,T-1
-        :param tgt_ids: shape B, T - target ids for each token 0,...,T-1
-        :param pad_id: pad id to exclude from loss
-        :return:  mean reduction over all batches and all tokens
+    def forward(self, logits: torch.Tensor, tgt_ids: torch.Tensor, pad_id: int):
+        """
+        logits: [B, T-1, V]  (predicts tokens 1..T-1)
+        tgt_ids: [B, T]      (targets tokens 0..T-1)
         """
         B, S, V = logits.shape
-        tgt_ids_shifted = tgt_ids[:, 1:]
-        loss = nn.functional.cross_entropy(
-            logits.reshape(-1, V), tgt_ids_shifted.reshape(-1), ignore_index=pad_id
+        tgt_ids_shifted = tgt_ids[:, 1:]  # [B, T-1]
+
+        return F.cross_entropy(
+            logits.reshape(-1, V),
+            tgt_ids_shifted.reshape(-1),
+            ignore_index=pad_id,
+            label_smoothing=self.label_smoothing,
         )
-        return loss
 
 
 def train_step(
-    model: nn.Module, batch: tuple, optimizer: torch.optim.Optimizer, loss_fn, pad_id
+    model: nn.Module, batch: tuple, optimizer: torch.optim.Optimizer, loss_fn, pad_id, scheduler=None
 ):
     model.train()
     src_ids, tgt_ids = batch
@@ -30,16 +35,28 @@ def train_step(
 
     logits = model(src_ids, tgt_ids)
 
-    pred = torch.argmax(logits, -1)
-    print("Prediction")
-    print(pred)
-    print("Ground Truth")
-    print(tgt_ids)
-
     loss = loss_fn(logits, tgt_ids, pad_id)
 
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
+    if scheduler:
+        scheduler.step()
+
+    return loss.item()
+
+
+def eval_step(
+    model: nn.Module, batch: tuple, loss_fn, pad_id
+):
+    with torch.no_grad():
+        model.eval()
+        src_ids, tgt_ids = batch
+        tgt_ids = tgt_ids.to("cuda")
+        src_ids = src_ids.to("cuda")
+
+        logits = model(src_ids, tgt_ids)
+
+        loss = loss_fn(logits, tgt_ids, pad_id)
 
     return loss.item()

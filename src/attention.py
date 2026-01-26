@@ -25,15 +25,20 @@ def scaled_dot_product_attention(
     scaled_factor = math.sqrt(query.shape[-1])
     W = torch.matmul(query, key.transpose(-2, -1))  # shape (B, ..., S, L)
     if is_causal:
-        # if casual - mask is down diagonal
-        i = torch.arange(S).unsqueeze(1)  # shape (S, 1)
-        j = torch.arange(L).unsqueeze(0)  # shape (1, L)
-        attn_mask = j <= i  # shape (B, ..., S, L)
+        S = query.shape[-2]
+        L = key.shape[-2]
+        i = torch.arange(S, device=W.device).unsqueeze(1)  # (S, 1)
+        j = torch.arange(L, device=W.device).unsqueeze(0)  # (1, L)
+        causal = (j <= i)  # (S, L)
+        if attn_mask is None:
+            attn_mask = causal
+        else:
+            attn_mask = attn_mask.to(device=W.device) & causal
+
     if attn_mask is not None:
         attn_mask = attn_mask.to(device=W.device)
         attn_mask = torch.broadcast_to(attn_mask, W.size())
-
-        W[~attn_mask] = -torch.inf
+        W = W.masked_fill(~attn_mask, float("-inf"))
 
     Z = torch.nn.functional.softmax(W / scaled_factor, dim=-1)  # shape (B, ..., S)
     if dropout_p:
